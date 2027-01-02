@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""--clean-dead zero through the converter: a tiny gated MoE model with planted dead neurons."""
+"""--clean-dead through the converter: a tiny gated MoE model with planted dead neurons."""
 from __future__ import annotations
 
 import hashlib
@@ -167,7 +167,13 @@ def test_zero_keeps_live_neurons_in_order_and_zero_rows_get_the_smallest_normal_
 @pytest.mark.parametrize("also_out", [False, True])
 def test_fingerprint_describes_what_the_reader_decodes(tmp_path: Path, cpu_trellis, monkeypatch, also_out: bool):
     """Rows that are exactly zero in the rotated basis (a dead expert, and cancelled rows inside a live block) are
-    written with the smallest normal scale; the original-basis copy behind --fingerprint is taken after that change."""
+    written with the smallest normal scale; the original-basis copy behind --fingerprint is taken after that change.
+
+    The copy and the reader unrotate with different FP64 operation orders, so where rotated rows are equal and
+    cancel (the zero neurons of expert 1) both give rounding noise around 1e-17 instead of the same bits; everything
+    else, including every row with the changed scale, is bit-identical."""
+    from fitq.convert import layer as fq_layer
+
     seen: dict[tuple[str, int], list[torch.Tensor]] = {}   # one copy per output, the primary first
     store = cd.store_orig_expert
 
@@ -216,6 +222,41 @@ def test_also_out_cleans_every_output_like_a_single_run(tmp_path: Path, tiny, cp
         assert meta["required_features"] == [cd.FEATURE]
         assert meta[cd.FEATURE]["layers"] == {"1": {"blocks": [3, 2, 2, 1], "full_blocks": 3}}
         verify_target(out, check_payloads=True)
+
+
+@pytest.mark.parametrize("extra, said", [
+    (["--clean-dead", "empirical"], "needs --clean-dead-shares PATH"),
+    (["--clean-dead", "zero", "--clean-dead-epsilon", "0.01"], "--clean-dead-epsilon: only with --clean-dead empirical"),
+    (["--clean-dead-shares", "SHARES"], "--clean-dead-shares: only with --clean-dead empirical"),
+    (["--clean-dead", "zero", "--clean-dead-weight-limit", "0.2", "--clean-dead-min-tokens", "4"],
+     "--clean-dead-weight-limit, --clean-dead-min-tokens: only with --clean-dead empirical"),
+    (["--clean-dead", "empirical", "--clean-dead-shares", "SHARES", "--clean-dead-min-tokens", "0"],
+     "--clean-dead-min-tokens: token floor 0: an integer of at least 1"),
+    (["--clean-dead", "empirical", "--clean-dead-shares", "SHARES", "--clean-dead-weight-limit", "0"],
+     "--clean-dead-weight-limit: weight limit 0.0: a finite number above 0"),
+    (["--clean-dead", "empirical", "--clean-dead-shares", "SHARES", "--clean-dead-weight-limit", "inf"],
+     "--clean-dead-weight-limit: weight limit inf: a finite number above 0"),
+    (["--clean-dead", "empirical", "--clean-dead-shares", "SHARES", "--clean-dead-epsilon", "-1"],
+     "--clean-dead-epsilon -1.0: a finite number >= 0"),
+    (["--clean-dead", "empirical", "--clean-dead-shares", "SHARES"], "--clean-dead-shares: "),
+    (["--clean-dead", "empirical", "--clean-dead-shares", "MISSING"], "--clean-dead-shares: "),
+])
+def test_bad_option_values_stop_the_conversion_before_it_writes(tmp_path: Path, tiny, cpu_trellis, extra, said):
+    """``SHARES`` names a file that is no share file (plain text), ``MISSING`` a path without one."""
+    model_dir, calib_dir, _ = tiny
+    (tmp_path / "shares.safetensors").write_text("not a share file\n")
+    paths = {"SHARES": str(tmp_path / "shares.safetensors"), "MISSING": str(tmp_path / "nowhere")}
+    with pytest.raises(SystemExit) as stop:
+        _convert(tmp_path, model_dir, calib_dir, "bad", [paths.get(x, x) for x in extra])
+    assert said in str(stop.value)
+    assert not (tmp_path / "out_bad").exists() and not (tmp_path / "work_bad").exists()      # nothing was begun
+
+
+def test_a_weight_limit_of_off_is_not_an_option_value(tmp_path: Path, tiny, cpu_trellis, capsys):
+    model_dir, calib_dir, _ = tiny
+    with pytest.raises(SystemExit) as stop:
+        _convert(tmp_path, model_dir, calib_dir, "off", ["--clean-dead", "empirical", "--clean-dead-weight-limit", "off"])
+    assert stop.value.code == 2 and "--clean-dead-weight-limit: invalid float value: 'off'" in capsys.readouterr().err
 
 
 def test_twosided_routed_experts_refused_with_clean_dead_zero(tmp_path: Path, tiny, cpu_trellis):
